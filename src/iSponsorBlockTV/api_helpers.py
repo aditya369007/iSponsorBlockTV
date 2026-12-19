@@ -261,14 +261,15 @@ class ApiHelper:
         return segments, ignore_ttl
 
     async def is_short(self, vid_id):
-        """Returns True if vid_id is a YouTube Short.
+        """Returns True if vid_id is a YouTube Short, False if it is a regular
+        video, or None if it couldn't be determined.
 
         youtube.com/shorts/<id> answers 200 for a Short and redirects to
-        /watch?v=<id> for a regular video. Fails open (False) on any error
-        so a network hiccup never interrupts a normal video.
+        /watch?v=<id> for a regular video. Anything else (network error, rate
+        limit, consent/region redirect...) is "unknown" and is not cached.
         """
         if not vid_id:
-            return False
+            return None
         if vid_id in self._shorts_cache:
             return self._shorts_cache[vid_id]
         url = constants.Youtube_shorts_url + vid_id
@@ -280,14 +281,15 @@ class ApiHelper:
                 timeout=ClientTimeout(total=5),
             ) as resp:
                 status = resp.status
+                location = resp.headers.get("Location", "")
         except (ClientError, TimeoutError):
-            return False
+            return None
         if status == 200:
             result = True
-        elif 300 <= status < 400:
+        elif 300 <= status < 400 and "/watch" in location and vid_id in location:
             result = False
         else:
-            return False  # Unexpected answer (rate limit, consent page...): don't cache
+            return None
         if len(self._shorts_cache) >= 500:
             self._shorts_cache.pop(next(iter(self._shorts_cache)))
         self._shorts_cache[vid_id] = result

@@ -68,8 +68,9 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.shorts_disconnected = False
         self.auto_play = True
         self.skip_shorts = False
-        self.last_regular_video = None
-        self.last_regular_time = 0.0
+        # Recently played videos, oldest first: [video_id, last known time].
+        # Filled in event order, so it never depends on async Shorts checks.
+        self._video_history = []
         self._last_blocked_video = None
         self._last_blocked_at = 0.0
         self.last_event_time = 0
@@ -84,12 +85,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self._playback_state.currentTime = event.current_time
         self._playback_state.duration = event.duration
         self._playback_state.state = event.state
-        if (
-            self.last_regular_video
-            and self._playback_state.videoId == self.last_regular_video
-            and event.current_time
-        ):
-            self.last_regular_time = event.current_time
+        self._update_history_time(self._playback_state.videoId, event.current_time)
         if self._state_callback:
             await self._state_callback(self._playback_state)
 
@@ -101,54 +97,88 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self._playback_state.videoId = event.video_id or ""
         self._playback_state.state = event.state
         if self.skip_shorts and event.video_id:
-            create_task(self._block_if_short(event.video_id, event.current_time))
+            self._record_video(event.video_id, event.current_time)
+            create_task(self._block_if_short(event.video_id))
         if self._state_callback:
             await self._state_callback(self._playback_state)
 
-    async def _block_if_short(self, video_id: str, current_time=None) -> bool:
+    def _record_video(self, video_id: str, current_time=None) -> None:
+        if not self._video_history or self._video_history[-1][0] != video_id:
+            self._video_history.append([video_id, 0.0])
+            del self._video_history[:-20]
+        self._update_history_time(video_id, current_time)
+
+    def _update_history_time(self, video_id: str, current_time) -> None:
+        if current_time and self._video_history and self._video_history[-1][0] == video_id:
+            self._video_history[-1][1] = current_time
+
+    async def _resume_target(self, short_id: str):
+        """Most recent history entry that is confirmed not to be a Short."""
+        for vid, time in reversed(list(self._video_history)):
+            if vid != short_id and await self.api_helper.is_short(vid) is False:
+                return vid, time
+        return None, 0.0
+
+    # Results of _block_if_short
+    NOT_SHORT = "not_short"  # Regular video, or couldn't tell (fail open)
+    BLOCKED = "blocked"  # A command was sent and accepted
+    IN_PROGRESS = "in_progress"  # Another task is already blocking this Short
+    FAILED = "failed"  # It's a Short but no command got through
+
+    async def _block_if_short(self, video_id: str, force: bool = False) -> str:
         """If video_id is a Short, play the last regular video again (where it
-        was left) or pause if there isn't one. Returns True if it was a Short."""
-        if not await self.api_helper.is_short(video_id):
-            if video_id != self.last_regular_video:
-                self.last_regular_video = video_id
-                self.last_regular_time = 0.0
-            if current_time:
-                self.last_regular_time = current_time
-            return False
+        was left) or pause if there isn't one."""
+        if await self.api_helper.is_short(video_id) is not True:
+            return self.NOT_SHORT
+        if not force and self._playback_state.videoId != video_id:
+            return self.NOT_SHORT  # The screen already moved on while we checked
 
         now = asyncio.get_running_loop().time()
-        if video_id == self._last_blocked_video and now - self._last_blocked_at < 5:
-            return True  # Already acting on this Short (duplicate nowPlaying)
+        if (
+            not force
+            and video_id == self._last_blocked_video
+            and now - self._last_blocked_at < 5
+        ):
+            return self.IN_PROGRESS  # Duplicate nowPlaying for the same Short
         self._last_blocked_video = video_id
         self._last_blocked_at = now
+        sent = False
         try:
-            if self.last_regular_video:
+            target, target_time = await self._resume_target(video_id)
+            if target:
                 self.logger.info(
                     "Blocked Short %s: going back to %s at %.0fs",
                     video_id,
-                    self.last_regular_video,
-                    self.last_regular_time,
+                    target,
+                    target_time,
                 )
-                await self._command(
+                sent = await self._command(
                     "setPlaylist",
-                    {
-                        "videoId": self.last_regular_video,
-                        "currentTime": int(self.last_regular_time),
-                    },
+                    {"videoId": target, "currentTime": int(target_time)},
                 )
             else:
                 self.logger.info("Blocked Short %s: pausing", video_id)
-                await self.pause()
+                sent = await self.pause()
         except Exception as e:  # Not connected yet; the reconnect's nowPlaying retries
             self.logger.debug("Couldn't block Short %s: %s", video_id, e)
-            self._last_blocked_video = None
-        return True
+        if not sent:
+            self._last_blocked_video = None  # Let the next event retry
+            return self.FAILED
+        return self.BLOCKED
 
     async def _recover_after_shorts_disconnect(self, video_id):
         if not video_id:
             return
-        if not await self._block_if_short(video_id):
-            await self.play_video(video_id)
+        result = await self._block_if_short(video_id, force=True)
+        if result == self.BLOCKED:
+            return
+        try:
+            if result == self.FAILED:
+                await self.pause()  # Couldn't redirect; at least stop the Short
+            else:
+                await self.play_video(video_id)  # Re-attach the remote
+        except Exception as e:
+            self.logger.debug("Recovery after Shorts disconnect failed: %s", e)
 
     # Ensures that we still are subscribed to the lounge
     async def _watchdog(self):
@@ -226,8 +256,9 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             # adState 0 = no ad playing (arrives with currentTime "0" right after an
             # ad ends/skips), 1082 = ad just skipped. Never treat these as ad start.
             if data["adState"] in {"0", "1082"}:
-                self.logger.info("Ad has ended, unmuting")
-                create_task(self.mute(False, override=True))
+                if self.mute_ads:
+                    self.logger.info("Ad has ended, unmuting")
+                    create_task(self.mute(False, override=True))
             elif (
                 self.skip_ads and data["isSkipEnabled"] == "true"
             ):  # YouTube uses strings for booleans
@@ -324,11 +355,12 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             mute_str = "false"
         if override or not self.volume_state.get("muted", "false") == mute_str:
             self.volume_state["muted"] = mute_str
-            # YouTube wants the volume when unmuting, so we send it
-            await self._command(
-                "setVolume",
-                {"volume": self.volume_state.get("volume", 100), "muted": mute_str},
-            )
+            # YouTube wants the volume when unmuting, so we send it, but only
+            # if we know it: guessing would blast the TV at full volume
+            params = {"muted": mute_str}
+            if "volume" in self.volume_state:
+                params["volume"] = self.volume_state["volume"]
+            await self._command("setVolume", params)
 
     async def play_video(self, video_id: str) -> bool:
         return await self._command("setPlaylist", {"videoId": video_id})
