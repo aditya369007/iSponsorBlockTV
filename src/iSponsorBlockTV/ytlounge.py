@@ -80,6 +80,7 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             self.auto_play = config.auto_play
             self.skip_shorts = getattr(config, "skip_shorts", False)
         self._command_mutex = asyncio.Lock()
+        self._volume_known = asyncio.Event()
 
     async def _handle_playback_state_event(self, event: PlaybackStateEvent) -> None:
         self._playback_state.currentTime = event.current_time
@@ -272,6 +273,8 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         # when unmuting (even if they already have it)
         elif event_type == "onVolumeChanged":
             self.volume_state = args[0]
+            if "volume" in self.volume_state:
+                self._volume_known.set()
         # Gets segments for the next video before it starts playing
         elif event_type == "autoplayUpNext":
             if len(args) > 0 and (vid_id := args[0]["videoId"]):  # if video id is not empty
@@ -354,13 +357,30 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         else:
             mute_str = "false"
         if override or not self.volume_state.get("muted", "false") == mute_str:
+            # YouTube ignores setVolume without a volume, and guessing one (e.g.
+            # 100) would blast the TV, so ask the TV for its volume if unknown
+            if "volume" not in self.volume_state:
+                await self._fetch_volume()
+            if "volume" not in self.volume_state:
+                # Without a volume YouTube treats it as 0, which leaves the TV
+                # silent even after unmuting, so do nothing instead
+                self.logger.warning("TV volume unknown, not (un)muting")
+                return
             self.volume_state["muted"] = mute_str
-            # YouTube wants the volume when unmuting, so we send it, but only
-            # if we know it: guessing would blast the TV at full volume
-            params = {"muted": mute_str}
-            if "volume" in self.volume_state:
-                params["volume"] = self.volume_state["volume"]
-            await self._command("setVolume", params)
+            await self._command(
+                "setVolume",
+                {"volume": self.volume_state["volume"], "muted": mute_str},
+            )
+
+    async def _fetch_volume(self, timeout: float = 2.0) -> None:
+        """Ask the TV for its volume; the answer arrives as onVolumeChanged."""
+        self._volume_known.clear()
+        try:
+            await self._command("getVolume")
+            await asyncio.wait_for(self._volume_known.wait(), timeout)
+            self.logger.info("Got TV volume: %s", self.volume_state.get("volume"))
+        except Exception as e:
+            self.logger.debug("Couldn't get TV volume: %s", e)
 
     async def play_video(self, video_id: str) -> bool:
         return await self._command("setPlaylist", {"videoId": video_id})

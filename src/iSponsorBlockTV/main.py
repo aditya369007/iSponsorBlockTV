@@ -70,6 +70,11 @@ class DeviceListener:
                 try:
                     self.logger.debug("Subscribing to lounge")
                     sub = await lounge_controller.subscribe_monitored(self)
+                    if (
+                        lounge_controller.mute_ads
+                        and "volume" not in lounge_controller.volume_state
+                    ):  # Learn the volume early so (un)muting ads works
+                        asyncio.create_task(lounge_controller._fetch_volume(5))
                     await sub
                     if lounge_controller.connected() and not self.cancelled:
                         self.logger.debug(
