@@ -4,6 +4,11 @@ SponsorBlock_actiontype = "skip"
 
 SponsorBlock_api = "https://sponsor.ajay.app/api/"
 Youtube_api = "https://www.googleapis.com/youtube/v3/"
+Youtube_shorts_url = "https://www.youtube.com/shorts/"
+browser_user_agent = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 skip_categories = (
     ("Sponsor", "sponsor"),

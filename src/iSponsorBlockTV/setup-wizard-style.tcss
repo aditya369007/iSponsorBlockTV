@@ -405,6 +405,12 @@ MigrationScreen {
     height: auto;
 }
 
+/* Block Shorts */
+#block-shorts-container{
+    padding: 1;
+    height: auto;
+}
+
 /* Use Proxy */
 #useproxy-container{
     padding: 1;

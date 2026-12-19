@@ -1038,6 +1038,33 @@ class AutoPlayManager(Vertical):
         self.config.auto_play = event.checkbox.value
 
 
+class BlockShortsManager(Vertical):
+    """Manager for Shorts blocking, allows enabling/disabling it."""
+
+    def __init__(self, config, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.config = config
+
+    def compose(self) -> ComposeResult:
+        yield Label("Block Shorts", classes="title")
+        yield Label(
+            "When a YouTube Short starts playing, go back to the last regular video"
+            " (or pause if there isn't one)",
+            classes="subtitle",
+            id="block-shorts-subtitle",
+        )
+        with Horizontal(id="block-shorts-container"):
+            yield Checkbox(
+                value=self.config.skip_shorts,
+                id="block-shorts-switch",
+                label="Block Shorts",
+            )
+
+    @on(Checkbox.Changed, "#block-shorts-switch")
+    def changed_block_shorts(self, event: Checkbox.Changed):
+        self.config.skip_shorts = event.checkbox.value
+
+
 class UseProxyManager(Vertical):
     """Manager for proxy use, allows enabling/disabling use of proxy."""
 
@@ -1136,6 +1163,9 @@ class ISponsorBlockTVSetup(App):
             )
             yield ApiKeyManager(config=self.config, id="api-key-manager", classes="container")
             yield AutoPlayManager(config=self.config, id="autoplay-manager", classes="container")
+            yield BlockShortsManager(
+                config=self.config, id="block-shorts-manager", classes="container"
+            )
             yield UseProxyManager(config=self.config, id="useproxy-manager", classes="container")
             yield SponsorBlockApiUrlManager(
                 config=self.config, id="sponsorblock-api-url-manager", classes="container"

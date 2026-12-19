@@ -67,17 +67,29 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
         self.logger = logger
         self.shorts_disconnected = False
         self.auto_play = True
+        self.skip_shorts = False
+        self.last_regular_video = None
+        self.last_regular_time = 0.0
+        self._last_blocked_video = None
+        self._last_blocked_at = 0.0
         self.last_event_time = 0
         if config:
             self.mute_ads = config.mute_ads
             self.skip_ads = config.skip_ads
             self.auto_play = config.auto_play
+            self.skip_shorts = getattr(config, "skip_shorts", False)
         self._command_mutex = asyncio.Lock()
 
     async def _handle_playback_state_event(self, event: PlaybackStateEvent) -> None:
         self._playback_state.currentTime = event.current_time
         self._playback_state.duration = event.duration
         self._playback_state.state = event.state
+        if (
+            self.last_regular_video
+            and self._playback_state.videoId == self.last_regular_video
+            and event.current_time
+        ):
+            self.last_regular_time = event.current_time
         if self._state_callback:
             await self._state_callback(self._playback_state)
 
@@ -88,8 +100,55 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
             self._playback_state.duration = event.duration
         self._playback_state.videoId = event.video_id or ""
         self._playback_state.state = event.state
+        if self.skip_shorts and event.video_id:
+            create_task(self._block_if_short(event.video_id, event.current_time))
         if self._state_callback:
             await self._state_callback(self._playback_state)
+
+    async def _block_if_short(self, video_id: str, current_time=None) -> bool:
+        """If video_id is a Short, play the last regular video again (where it
+        was left) or pause if there isn't one. Returns True if it was a Short."""
+        if not await self.api_helper.is_short(video_id):
+            if video_id != self.last_regular_video:
+                self.last_regular_video = video_id
+                self.last_regular_time = 0.0
+            if current_time:
+                self.last_regular_time = current_time
+            return False
+
+        now = asyncio.get_running_loop().time()
+        if video_id == self._last_blocked_video and now - self._last_blocked_at < 5:
+            return True  # Already acting on this Short (duplicate nowPlaying)
+        self._last_blocked_video = video_id
+        self._last_blocked_at = now
+        try:
+            if self.last_regular_video:
+                self.logger.info(
+                    "Blocked Short %s: going back to %s at %.0fs",
+                    video_id,
+                    self.last_regular_video,
+                    self.last_regular_time,
+                )
+                await self._command(
+                    "setPlaylist",
+                    {
+                        "videoId": self.last_regular_video,
+                        "currentTime": int(self.last_regular_time),
+                    },
+                )
+            else:
+                self.logger.info("Blocked Short %s: pausing", video_id)
+                await self.pause()
+        except Exception as e:  # Not connected yet; the reconnect's nowPlaying retries
+            self.logger.debug("Couldn't block Short %s: %s", video_id, e)
+            self._last_blocked_video = None
+        return True
+
+    async def _recover_after_shorts_disconnect(self, video_id):
+        if not video_id:
+            return
+        if not await self._block_if_short(video_id):
+            await self.play_video(video_id)
 
     # Ensures that we still are subscribed to the lounge
     async def _watchdog(self):
@@ -222,12 +281,19 @@ class YtLoungeApi(pyytlounge.YtLoungeApi):
                 data = args[0]
                 video_id_saved = data.get("videoId", None)
                 self.shorts_disconnected = False
-                create_task(self.play_video(video_id_saved))
+                if self.skip_shorts:
+                    create_task(self._recover_after_shorts_disconnect(video_id_saved))
+                else:
+                    create_task(self.play_video(video_id_saved))
         elif event_type == "loungeScreenDisconnected":
             if args:  # Sometimes it's empty
                 data = args[0]
                 if data["reason"] == "disconnectedByUserScreenInitiated":  # Short playing?
                     self.shorts_disconnected = True
+                    if self.skip_shorts:
+                        self.logger.info(
+                            "Screen disconnected the remote (Short opened?), will check on reconnect"
+                        )
         elif event_type == "onAutoplayModeChanged":
             create_task(self.set_auto_play_mode(self.auto_play))
 

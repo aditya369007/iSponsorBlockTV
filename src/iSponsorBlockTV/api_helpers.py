@@ -3,7 +3,7 @@ from hashlib import sha256
 from asyncio import FIRST_COMPLETED, Task, create_task, wait
 from typing import AsyncIterator, Collection, TypeVar
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from cache import AsyncLRU
 from pyytlounge.wrapper import api_base
 
@@ -62,6 +62,7 @@ class ApiHelper:
         self.num_devices = len(config.devices)
         self.minimum_skip_length = config.minimum_skip_length
         self.sponsorblock_api_url = config.sponsorblock_api_url
+        self._shorts_cache = {}
 
     @staticmethod
     def _normalize_pairing_code(pairing_code):
@@ -258,6 +259,39 @@ class ApiHelper:
         except BaseException:
             pass
         return segments, ignore_ttl
+
+    async def is_short(self, vid_id):
+        """Returns True if vid_id is a YouTube Short.
+
+        youtube.com/shorts/<id> answers 200 for a Short and redirects to
+        /watch?v=<id> for a regular video. Fails open (False) on any error
+        so a network hiccup never interrupts a normal video.
+        """
+        if not vid_id:
+            return False
+        if vid_id in self._shorts_cache:
+            return self._shorts_cache[vid_id]
+        url = constants.Youtube_shorts_url + vid_id
+        try:
+            async with self.web_session.head(
+                url,
+                allow_redirects=False,
+                headers={"User-Agent": constants.browser_user_agent},
+                timeout=ClientTimeout(total=5),
+            ) as resp:
+                status = resp.status
+        except (ClientError, TimeoutError):
+            return False
+        if status == 200:
+            result = True
+        elif 300 <= status < 400:
+            result = False
+        else:
+            return False  # Unexpected answer (rate limit, consent page...): don't cache
+        if len(self._shorts_cache) >= 500:
+            self._shorts_cache.pop(next(iter(self._shorts_cache)))
+        self._shorts_cache[vid_id] = result
+        return result
 
     async def mark_viewed_segments(self, uuids):
         """Marks the segments as viewed in the SponsorBlock API
